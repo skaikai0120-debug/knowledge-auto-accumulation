@@ -1,0 +1,511 @@
+仕様書 v2
+Slack → WordPress ナレッジ自動蓄積システム
+
+=====================================
+1. 目的
+=====================================
+
+Slack専用チャネル #knowledge-inbox に投稿されたURL付きナレッジ情報を、
+WordPressのカスタム投稿タイプ knowledge として自動保存する。
+
+構成は：
+
+  Slack → Cloudflare Tunnel → WordPress（Docker） → DB保存
+
+外部APIサーバは使用しない。WordPressのmu-plugin 1ファイルで実装する。
+
+=====================================
+2. システム構成
+=====================================
+
+2.1 コンポーネント
+  - Slack App（Events API + Interactivity API）
+  - Cloudflare Tunnel（HTTPS公開）
+  - WordPress（Docker）
+  - WordPress内 mu-plugin 1ファイルで実装
+
+2.2 Request URL（Slack Events API）
+
+  推奨: https://<ホスト>/wp-json/kb/v1/slack/events
+  互換: https://<ホスト>/slack/events
+
+  両方対応必須。
+
+2.3 Interactivity URL（Slack Interactivity & Shortcuts）
+
+  https://<ホスト>/slack/interactions
+
+2.4 動的URL切り替え
+
+  localhost / ngrok / Cloudflare Tunnel など、外部アクセス時のホスト名を
+  HTTP_HOST から動的に検出し、WordPress の siteurl / home を自動置換する。
+  HTMLバッファリングで CSS・フォントの localhost 参照も一括置換する。
+
+=====================================
+3. Slack側仕様
+=====================================
+
+3.1 対象チャネル
+  - チャネル名: knowledge-inbox
+  - public想定（privateにする場合は groups:history 追加）
+  - Botを必ずチャネルに invite する
+
+3.2 Slack App設定
+
+  必須 Bot Token Scopes:
+    - channels:history
+    - chat:write
+    - reactions:write
+
+  Event Subscriptions:
+    - Subscribe to bot events: message.channels
+
+  Interactivity & Shortcuts:
+    - Request URL: https://<ホスト>/slack/interactions
+
+3.3 取得・保存するSlack情報
+  - event_id
+  - channel
+  - user
+  - text
+  - ts
+  - team_id
+
+=====================================
+4. Slack投稿フォーマット仕様
+=====================================
+
+4.1 取り込み条件
+
+  保存対象は以下すべて満たすもの：
+    - event.type == "message"
+    - event.subtype が存在しない
+    - event.bot_id / event.bot_profile が存在しない（Bot自身の投稿を除外）
+    - event.channel == SLACK_TARGET_CHANNEL_ID
+    - event.text が空でない
+
+4.2 投稿フォーマット（自動判定方式）
+
+  各行を以下の基準で自動判定する（行の順番は問わない）：
+
+    - URL行:      http で始まる行（Slack の <http...|label> 形式含む）
+    - 優先度行:    A / B / C / Z のいずれか1文字のみの行（大小文字無視）
+    - メッセージ行: 上記以外の空でない行
+
+  ※ 空行は無視される
+
+4.3 入力パターン（Case定義）
+
+  | Case  | 入力                        | 優先度   | メッセージ |
+  |-------|-----------------------------|----------|------------|
+  | Case1 | メッセージ + 優先度 + URL   | 入力値   | 入力値     |
+  | Case2 | URL のみ                    | Z（自動）| 空         |
+  | Case3 | 優先度 + URL                | 入力値   | 空         |
+
+  上記3パターンに合致しない場合 → Bot がスレッド返信で「登録されませんでした。」と通知。
+    例: URLなし、URL2個、メッセージ2行、優先度2個、など
+
+4.4 バリデーション条件
+  - URL が正確に1個あること（必須）
+  - URL が有効な形式であること（FILTER_VALIDATE_URL）
+  - 優先度は 0個 or 1個
+  - メッセージは 0個 or 1個
+
+4.5 デフォルト値
+  | 項目     | デフォルト |
+  |----------|-----------|
+  | 優先度   | Z         |
+  | メッセージ | 空       |
+  | ジャンル  | 自動判定  |
+
+4.6 タイトル自動取得
+  - OGP（og:title）から自動取得
+  - OGP取得できない場合は <title> タグから取得
+  - いずれも取得できない場合はURLをタイトルとする
+
+4.7 ジャンル自動判定
+  - OGPタイトル・説明文・ページ本文テキストに対して
+    各ジャンルのキーワード（タクソノミーの説明欄に登録）をマッチング
+  - ヒット数上位3ジャンルを自動付与
+
+=====================================
+5. URL正規化
+=====================================
+
+  重複検知の精度向上のため、保存前にURLを正規化する。
+
+  処理内容：
+    - スキーム: 小文字化
+    - ホスト: 小文字化（www. は維持）
+    - パス: 末尾スラッシュ除去（ルート "/" は除く）
+    - クエリ: トラッキングパラメータ除去、パラメータ名でソート
+    - フラグメント: 除去
+    - ポート: デフォルトポート（80/443）は除去
+
+  除去するトラッキングパラメータ:
+    utm_source, utm_medium, utm_campaign, utm_term, utm_content,
+    fbclid, gclid, gad_source, gbraid, wbraid,
+    mc_cid, mc_eid, ref, ref_src, ref_url
+
+=====================================
+6. URL重複時の上書き機能
+=====================================
+
+6.1 動作フロー
+
+  1. 投稿されたURLが既存ナレッジと一致した場合
+  2. Botがスレッド返信で上書き確認メッセージを表示:
+
+     この URL は既に登録済みです。上書きしますか？
+
+     〇 上書き前
+     　メッセージ：（既存値）
+     　優先度：（既存値）
+
+     〇 上書き後
+     　メッセージ：（新規入力値 or 「（変更なし）」）
+     　優先度：（新規入力値 or 「（変更なし）」）
+
+     [上書きする] [キャンセル]
+
+  3. 「上書きする」→ 既存投稿を更新
+  4. 「キャンセル」→ 何もしない
+
+6.2 上書き時の更新ルール
+
+  - 入力があったフィールドのみ更新する
+  - 入力がなかったフィールドは既存値を維持する
+  - タイトル: OGP再取得で常に更新
+  - ジャンル: 再判定で常に更新
+  - OGP情報（タイトル・説明・画像）: 再取得で更新
+
+6.3 上書き完了メッセージ
+
+  上書きが完了しました。
+  タイトル: （OGPタイトル）
+
+=====================================
+7. 成功時リアクション
+=====================================
+
+  新規登録が成功した場合、元のSlackメッセージに ✅ リアクションを付与する。
+  （reactions.add API使用、reactions:write スコープ必須）
+
+=====================================
+8. スレッド返信
+=====================================
+
+  Botからの返信（エラー通知・重複確認）はすべてスレッド返信として送信する。
+  chat.postMessage の thread_ts パラメータに元メッセージの ts を指定。
+
+=====================================
+9. WordPress実装仕様
+=====================================
+
+9.1 実装ファイル
+  wp-content/mu-plugins/slack-knowledge-collector.php
+  単一ファイルで完結。
+
+9.2 Custom Post Type
+  - CPT名: knowledge
+  - ラベル: ナレッジ
+  - public, has_archive, show_in_rest 有効
+  - supports: title, editor, custom-fields
+
+9.3 Taxonomy
+
+  knowledge_genre（階層あり）
+    ラベル: ジャンル
+    デフォルトジャンル（バージョン管理付きシード）:
+      - AI（キーワード: AI,人工知能,機械学習,LLM,GPT,Claude 等）
+      - 法務（キーワード: 法務,契約,法律,コンプライアンス 等）
+      - 教育（キーワード: 教育,研修,学習,トレーニング 等）
+      - インフラ（キーワード: インフラ,サーバー,AWS,Docker 等）
+      - 雑談（キーワード: 雑談,雑記,日記,つぶやき 等）
+      - その他（キーワードなし）
+
+  knowledge_tag（階層なし）
+    ラベル: ナレッジタグ
+
+9.4 Meta Fields
+
+  保存するメタ：
+    - _knowledge_url          : ナレッジのURL
+    - _knowledge_priority     : 優先度（A/B/C/Z）
+    - _knowledge_message      : メッセージ（ユーザ入力のメモ）
+    - _knowledge_url_title    : OGPタイトル
+    - _knowledge_url_description : OGP説明文
+    - _knowledge_url_image    : OGP画像URL
+    - _slack_event_id         : Slackイベント ID
+    - _slack_user             : Slackユーザ ID
+    - _slack_ts               : Slackメッセージタイムスタンプ
+
+  ※ post_title = OGPタイトル（自動取得）
+  ※ post_content = 空
+
+=====================================
+10. 管理画面仕様
+=====================================
+
+10.1 一覧画面のカスタム列
+
+  | タイトル | URL | ジャンル | 優先度 | メッセージ |
+
+  - URL列: 短縮表示 + OGPタイトル表示 + ホバーカード（OGP画像・タイトル・説明）
+  - ジャンル列: チップ表示（青色）
+  - 優先度列: チップ表示（A=橙, B=緑, C=青紫, Z=灰）
+  - メッセージ列: テキスト表示
+
+10.2 インライン編集
+
+  優先度・メッセージは一覧画面上でクリック→直接編集可能。
+    - 優先度: ドロップダウン（A/B/C/Z）
+    - メッセージ: テキスト入力
+  AJAX（wp_ajax_skc_inline_edit）で非同期保存。
+
+10.3 クイック編集
+
+  WordPress標準のクイック編集に優先度・メッセージ欄を追加。
+    - 優先度: select（A/B/C/Z）
+    - メッセージ: text input
+  既存値のプリフィル対応（inlineEditPost.edit ラップ）。
+
+10.4 OGP一括取得ボタン
+
+  OGP未取得のナレッジがある場合、管理画面上部に
+  「OGP を一括取得」ボタンを表示。
+
+=====================================
+11. エンドポイント仕様
+=====================================
+
+11.1 REST API エンドポイント
+  POST /wp-json/kb/v1/slack/events
+  register_rest_route で実装。permission_callback は __return_true。
+
+11.2 互換エンドポイント
+  POST /slack/events
+  parse_request フックで受信し、同一処理関数へ委譲。
+
+11.3 Interactivity エンドポイント
+  POST /slack/interactions
+  parse_request フックで受信。Slack の block_actions を処理。
+  対応アクション:
+    - skc_duplicate_save: 上書き実行
+    - skc_duplicate_cancel: キャンセル
+
+=====================================
+12. セキュリティ仕様
+=====================================
+
+12.1 Slack署名検証
+
+  使用ヘッダー:
+    - X-Slack-Request-Timestamp
+    - X-Slack-Signature
+
+  検証手順:
+    1. timestamp が現在時刻 ±5分以内であること
+    2. base_string = "v0:{timestamp}:{rawBody}"
+    3. HMAC-SHA256(signing_secret) でハッシュ生成
+    4. "v0=" + hash を作成
+    5. hash_equals による timing-safe 比較
+    6. 不一致なら HTTP 401
+
+  Events API、Interactivity API 両方で検証を実施。
+
+12.2 重複排除
+
+  - slack_event_id によるイベント重複排除
+  - slack_ts による Catch-up 時の重複排除
+  - URL正規化による同一URLの重複検知
+
+12.3 Bot無限ループ防止
+
+  event.bot_id / event.bot_profile が存在するメッセージは無視する。
+  Bot自身の返信（「登録されませんでした。」等）を再処理しないようにする。
+
+12.4 AJAX セキュリティ
+
+  インライン編集は wp_ajax_ フックで実装し、
+  nonce 検証（check_ajax_referer）+ 権限チェック（edit_posts）を実施。
+
+=====================================
+13. OGP取得仕様
+=====================================
+
+13.1 取得方法
+
+  wp_remote_get でURLにアクセスし、HTMLからOGPメタタグを抽出する。
+
+  User-Agent: ブラウザ偽装（Chrome相当）
+    Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ...
+  タイムアウト: 10秒
+  SSL検証: 無効（証明書問題回避）
+
+13.2 抽出優先順位
+
+  タイトル:
+    1. og:title
+    2. <title>タグ
+
+  説明文:
+    1. og:description
+    2. meta[name="description"]
+
+  画像:
+    1. og:image
+
+  本文テキスト:
+    - <body> 内から script/style/nav/header/footer 除去
+    - HTMLタグ除去 → 先頭5000文字を保持（ジャンル判定用）
+
+=====================================
+14. Catch-up機能
+=====================================
+
+  サーバー停止中の未処理メッセージを自動取り込みする機能。
+
+14.1 自動実行
+  - init フック（priority 20）で自動実行
+  - transient で30分間隔に制御
+
+14.2 手動実行
+  - 管理画面のナレッジ一覧に「Catch-up 実行」ボタンを表示
+  - nonce + manage_options 権限チェック
+
+14.3 処理フロー
+  1. conversations.history API で前回処理以降のメッセージを取得
+  2. 開始地点: skc_last_catchup_ts → 既存投稿の最新ts → 24時間前
+  3. 各メッセージをパース → バリデーション → 重複チェック → OGP取得 → 保存
+  4. URL重複はサイレントスキップ（確認ダイアログなし）
+  5. ページネーション対応（cursor ベース、100件ずつ）
+
+=====================================
+15. 環境変数
+=====================================
+
+  SLACK_SIGNING_SECRET=xxxxx
+  SLACK_TARGET_CHANNEL_ID=C0123456789
+  SLACK_BOT_TOKEN=xoxb-xxxxx
+  CLOUDFLARE_TUNNEL_TOKEN=xxxxx
+
+  ※ wp-config.php での define() または .env 経由の getenv() 両対応。
+  ※ plugins_loaded フック（priority 1）で環境変数から自動定義。
+
+=====================================
+16. エラーハンドリング
+=====================================
+
+  | 状態               | 対応                                    |
+  |--------------------|-----------------------------------------|
+  | 署名失敗           | HTTP 401                                |
+  | JSON不正           | HTTP 400                                |
+  | バリデーション失敗 | スレッド返信「登録されませんでした。」   |
+  | URL重複            | スレッド返信（上書き確認ダイアログ）     |
+  | 保存失敗           | HTTP 500 + ログ出力                     |
+  | event重複          | サイレントスキップ                      |
+  | 対象外メッセージ   | サイレントスキップ                      |
+  | OGP取得失敗        | URLをタイトル代替、ログ出力             |
+
+=====================================
+17. ログ出力
+=====================================
+
+  error_log() 経由で PHP エラーログに出力。
+  プレフィックス: [SlackKnowledgeCollector]
+
+  主なログポイント:
+    - URL Verification 受信
+    - 署名検証失敗
+    - イベント重複スキップ
+    - バリデーション失敗
+    - URL重複検出
+    - 保存成功（post_id, title）
+    - 保存失敗
+    - OGP取得失敗
+    - Slack API エラー（postMessage, reactions.add）
+    - Catch-up 結果
+
+=====================================
+18. 受け入れテスト条件
+=====================================
+
+  1. URL Verification 成功
+  2. Case1（メッセージ+優先度+URL、順番入替え）で knowledge が1件作成される
+  3. Case2（URLのみ）で優先度Z、メッセージ空で保存される
+  4. Case3（優先度+URL）でメッセージ空で保存される
+  5. URLなし投稿 → Bot がスレッド返信「登録されませんでした。」
+  6. URL2個投稿 → Bot がスレッド返信「登録されませんでした。」
+  7. 同じURL投稿 → 上書き確認ダイアログ → 上書き実行 → 既存投稿が更新
+  8. 上書き時、入力のなかったフィールドは既存値が維持される
+  9. 新規登録成功時に ✅ リアクションが付く
+  10. event再送時に重複しない
+  11. 別チャネル投稿は無視
+  12. Bot自身の投稿は無視（無限ループしない）
+  13. OGPタイトルが自動取得される
+  14. ジャンルが自動判定される
+  15. 管理画面一覧にURL・ジャンル・優先度・メッセージ列が表示される
+  16. 優先度・メッセージがインライン編集できる
+  17. クイック編集で優先度・メッセージが編集できる
+  18. Catch-up で未処理メッセージが取り込まれる
+  19. トラッキングパラメータ付きURLが正規化されて保存される
+
+=====================================
+19. 成果物
+=====================================
+
+  wp-content/mu-plugins/slack-knowledge-collector.php（単一ファイル）
+
+  含まれる実装:
+    - CPT + タクソノミー登録
+    - デフォルトジャンルシード
+    - 管理画面カスタム列（CSS + JS）
+    - OGPホバーカード
+    - インライン編集（AJAX）
+    - クイック編集（quick_edit_custom_box）
+    - OGP一括取得ボタン
+    - REST API ルート
+    - 互換エンドポイント
+    - Interactivity エンドポイント
+    - Slack 署名検証
+    - メッセージフィルタ（Bot除外含む）
+    - メッセージパーサ（自動判定方式）
+    - バリデーション
+    - 保存処理
+    - URL正規化
+    - URL重複チェック + 上書き機能
+    - OGP抽出
+    - ジャンル自動判定
+    - Slack postMessage ラッパー（スレッド返信対応）
+    - Slack reactions.add ラッパー
+    - Catch-up 機能（自動 + 手動）
+    - 重複排除（event_id + ts）
+    - 環境変数自動定義
+    - 動的URL切り替え
+    - ログ出力
+
+=====================================
+20. v1 → v2 変更点サマリ
+=====================================
+
+  - 投稿フォーマット: kb:/url:/genre: 等のキー指定形式を廃止
+    → URL/優先度/メッセージの自動判定方式に統一
+  - 優先度: S/A/B → A/B/C/Z の4段階に変更
+  - status フィールド廃止 → message フィールドに置換
+  - source フィールド廃止
+  - memo（post_content）廃止 → メッセージに統合
+  - URL重複時: 新規作成 → 既存投稿の上書き更新に変更
+  - 上書き時の未入力フィールドは既存値を維持
+  - バリデーション失敗時: サイレント → Bot がスレッド返信で通知
+  - 成功時に ✅ リアクション追加
+  - URL正規化（トラッキングパラメータ除去等）追加
+  - Bot応答はすべてスレッド返信に変更
+  - Bot無限ループ防止（bot_id/bot_profile チェック）追加
+  - インライン編集・クイック編集機能追加
+  - OGPホバーカード追加
+  - OGP一括取得ボタン追加
+  - Interactivity エンドポイント追加
+  - reactions:write スコープ追加
+  - OGP取得のUser-Agentをブラウザ偽装に変更
+  - www. 除去を廃止（アクセス不能サイト対策）

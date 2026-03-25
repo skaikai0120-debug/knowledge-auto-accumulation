@@ -1,0 +1,278 @@
+📘 仕様書
+Slack → WordPress ナレッジ自動蓄積システム
+1. 目的
+
+Slack専用チャネル #knowledge-inbox に投稿されたナレッジ情報を、
+WordPressのカスタム投稿タイプ knowledge として自動保存する。
+
+構成は：
+
+Slack → Cloudflare Tunnel → WordPress（Docker） → DB保存
+
+外部APIサーバは使用しない。WordPressのみで実装する。
+
+2. システム構成
+2.1 コンポーネント
+
+Slack App（Events API）
+
+Cloudflare Tunnel（HTTPS公開）
+
+WordPress（Docker）
+
+WordPress内 mu-plugin 1ファイルで実装
+
+2.2 Request URL
+
+Slack Event Subscriptions の Request URL は以下どちらでも動作するようにする：
+
+推奨：
+
+https://kb.example.com/wp-json/kb/v1/slack/events
+
+互換：
+
+https://kb.example.com/slack/events
+
+両方対応必須。
+
+3. Slack側仕様
+3.1 対象チャネル
+
+チャネル名：knowledge-inbox
+
+public想定（privateにする場合はgroups:history追加）
+
+Botを必ずチャネルにinviteする
+
+3.2 Slack App設定
+必須Bot Token Scope
+channels:history
+Event Subscriptions
+
+Subscribe to bot events:
+
+message.channels
+3.3 取得・保存するSlack情報
+
+event_id
+
+channel
+
+user
+
+text
+
+ts
+
+team_id
+
+4. Slack投稿フォーマット仕様（厳密）
+4.1 取り込み条件
+
+保存対象は以下すべて満たすもの：
+
+event.type == "message"
+
+event.subtype が存在しない
+
+event.channel == SLACK_TARGET_CHANNEL_ID
+
+event.text が kb: で始まる
+
+4.2 投稿フォーマット
+kb: タイトル（必須）
+url: https://example.com（必須）
+genre: AI,法務（任意・最大3）
+tag: タグ1,タグ2（任意）
+priority: S|A|B（任意）
+status: INBOX|整理中|確定|要レビュー|保留|アーカイブ（任意）
+memo: ここから本文
+改行OK
+複数行OK
+最後まで全文memo扱い
+4.3 パース仕様
+キー判定
+
+行頭の以下キーのみ認識：
+
+kb:
+
+url:
+
+genre:
+
+tag:
+
+priority:
+
+status:
+
+memo:
+
+大小文字は無視（小文字化して判定）
+
+memoの仕様（重要）
+
+memo: 行を検出したら
+
+その行以降の全文をすべて memo とする
+
+memo以降に他キーが出ても無視する
+
+4.4 デフォルト値
+項目	デフォルト
+priority	B
+status	INBOX
+genre	空
+tag	空
+4.5 バリデーション
+
+保存必須条件：
+
+kb（タイトル）が空でない
+
+urlが有効なURL形式
+
+満たさない場合：
+
+保存しない
+
+ログ出力
+
+HTTP 200を返す
+
+5. WordPress実装仕様
+5.1 実装場所
+wp-content/mu-plugins/slack-knowledge-collector.php
+
+単一ファイルで完結。
+
+5.2 Custom Post Type
+CPT名
+knowledge
+5.3 Taxonomy
+knowledge_genre
+knowledge_tag
+5.4 Meta Fields
+
+保存するメタ：
+
+source_url
+
+priority
+
+status
+
+raw_text
+
+slack_event_id
+
+slack_channel_id
+
+slack_user_id
+
+slack_ts
+
+slack_team_id
+
+6. エンドポイント仕様
+6.1 RESTエンドポイント
+POST /wp-json/kb/v1/slack/events
+
+register_rest_route で実装。
+
+6.2 互換エンドポイント
+POST /slack/events
+
+parse_request フックで受信し、同一処理関数へ委譲。
+
+7. セキュリティ仕様（必須）
+7.1 Slack署名検証
+
+使用ヘッダー：
+
+X-Slack-Request-Timestamp
+
+X-Slack-Signature
+
+検証手順：
+
+timestampが現在時刻±5分以内であること
+
+base_string = "v0:{timestamp}:{rawBody}"
+
+HMAC-SHA256(signing_secret)
+
+"v0=" + hash を作成
+
+timing-safe比較
+
+不一致なら HTTP 401
+
+7.2 重複排除
+
+slack_event_id を保存
+
+同じ event_id が存在する場合は保存しない
+
+7.3 応答時間
+
+Slackへは即HTTP 200を返す
+
+保存処理は軽量で行う
+
+8. Cloudflare Tunnel前提
+
+docker-compose に cloudflared を追加。
+
+公開ホスト名：
+
+kb.example.com
+
+Service：
+
+http://wordpress:80
+9. 環境変数
+SLACK_SIGNING_SECRET=xxxxx
+SLACK_TARGET_CHANNEL_ID=C0123456789
+CLOUDFLARE_TUNNEL_TOKEN=xxxxx
+10. エラーハンドリング
+状態	対応
+署名失敗	401
+URL不正	保存しない（ログ）
+event重複	保存しない
+その他例外	500
+11. 受け入れテスト条件
+
+URL Verification成功
+
+kb投稿でknowledgeが1件作成
+
+genre最大3制限確認
+
+event再送時に重複しない
+
+kbなし投稿は無視
+
+別チャネル投稿は無視
+
+12. 成果物要件
+
+Claude Codeは以下を生成すること：
+
+mu-plugin 完全コード
+
+CPT + taxonomy登録コード
+
+RESTルート実装
+
+/slack/events互換処理
+
+署名検証実装
+
+パーサ実装
+
+重複排除実装
+
+ログ出力

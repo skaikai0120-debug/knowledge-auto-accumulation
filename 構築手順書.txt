@@ -1,0 +1,156 @@
+ ---
+  # ナレッジ自動蓄積システム 構築手順書
+
+  ## 概要
+
+  Slack チャンネルに投稿したナレッジ情報を、WordPress に自動保存するシステム。
+
+  Slack (#knowledge-inbox)
+    ↓ Events API
+  ngrok (HTTPS公開)
+    ↓
+  WordPress (Docker / localhost:8888) + mu-plugin
+    ↓
+  MySQL (Docker)
+
+  ---
+
+  ## 前提環境
+
+  - Windows 11
+  - Docker Desktop インストール済み
+  - ngrok インストール済み・アカウント認証済み
+  - Slack ワークスペースの管理権限
+
+  ---
+
+  ## 構築手順
+
+  ### 1. プロジェクトファイルの作成
+
+  | ファイル | 内容 |
+  |---------|------|
+  | docker-compose.yml | WordPress + MySQL のコンテナ定義 |
+  | .env | 環境変数（秘匿情報） |
+  | .env.example | 環境変数のテンプレート |
+  | wp-content/mu-plugins/slack-knowledge-collector.php | Slack連携プラグイン（単一ファイル） |
+
+  ### 2. Slack App の作成・設定
+
+  1. https://api.slack.com/apps にアクセス
+  2. 「Create New App」→「From scratch」でアプリを作成
+  3. Basic Information から Signing Secret をコピー
+  4. App Home で Bot の Display Name を設定
+  5. OAuth & Permissions で Bot Token Scope を追加： channels:history
+  6. ワークスペースにアプリをインストール
+
+  ### 3. .env ファイルの設定
+
+  以下の値を実際の値に書き換えた。
+
+  - SLACK_SIGNING_SECRET=（Slack App の Basic Information → Signing Secret）
+  - SLACK_TARGET_CHANNEL_ID=（対象チャンネルのID）
+
+  チャンネルID の確認方法：Slack でチャンネル名をクリック → 詳細の一番下に表示される
+
+  ### 4. docker-compose.yml の修正
+
+  WordPress コンテナに Slack 関連の環境変数を追加した。
+
+  - SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET}
+  - SLACK_TARGET_CHANNEL_ID: ${SLACK_TARGET_CHANNEL_ID}
+
+  ### 5. Docker コンテナの起動
+
+  docker compose up -d
+
+  - WordPress: http://localhost:8888
+  - WordPress 管理画面: http://localhost:8888/wp-admin/
+
+  ### 6. ローカル動作テスト
+
+  curl で URL Verification テストを実施。
+  REST エンドポイント（/wp-json/kb/v1/slack/events）と互換エンドポイント（/slack/events）の両方で {"challenge":"test"} が正常に返ることを確認した。
+
+  ### 7. ngrok でHTTPS公開
+
+  ドメイン未取得のため、Cloudflare Tunnel の代わりに ngrok を使用した。
+
+  ngrok http 8888
+
+  発行された固定URL: https://vernice-nonumbilical-lauretta.ngrok-free.dev
+
+  ### 8. Slack Event Subscriptions の設定
+
+  1. https://api.slack.com/apps → アプリ選択
+  2. Event Subscriptions → Enable Events を On
+  3. Request URL に ngrok の URL + /wp-json/kb/v1/slack/events を入力
+  4. 自動で Verification が走り「Verified」と表示されることを確認
+  5. Subscribe to bot events で message.channels を追加
+  6. Save Changes
+
+  ### 9. Bot をチャンネルに招待
+
+  Slack の対象チャンネルで /invite @Bot名 を実行。
+
+  ### 10. mu-plugin の修正（Slack URL書式対応）
+
+  テスト投稿時に Validation failed: url_invalid エラーが発生。
+  原因：Slack がメッセージ内の URL を <https://example.com> 形式に自動変換するため。
+  slack-knowledge-collector.php の URL パース部分に、<> を除去する処理を追加して修正した。
+
+  ### 11. ngrok 自動起動設定
+
+  PC 再起動時に ngrok が自動起動するよう設定した。
+
+  1. Win + R → shell:startup でスタートアップフォルダを開く
+  2. ngrok-knowledge.bat を作成（内容: start /min ngrok http 8888）
+
+  ### 12. 動作確認（本番テスト）
+
+  Slack の対象チャンネルにテスト投稿し、WordPress 管理画面のナレッジ一覧に表示されることを確認した。
+
+  ---
+
+  ## 日常の使い方
+
+  ### ナレッジの投稿（Slack）
+
+  対象チャンネルに以下のフォーマットで投稿する：
+
+  kb: タイトル（必須）
+  url: https://example.com（必須）
+  genre: AI,法務（任意・最大3つ）
+  tag: タグ1,タグ2（任意）
+  priority: S|A|B（任意・デフォルトB）
+  status: INBOX|整理中|確定|要レビュー|保留|アーカイブ（任意・デフォルトINBOX）
+  memo: 自由メモ（任意・複数行OK・この行以降すべてmemo扱い）
+
+  ### ナレッジの確認・編集（WordPress）
+
+  http://localhost:8888/wp-admin/edit.php?post_type=knowledge
+
+  ### PC 再起動後
+
+  - Docker Desktop が自動起動 → WordPress + MySQL コンテナが立ち上がる
+  - スタートアップバッチにより ngrok が自動起動
+
+  ---
+
+  ## トラブルシューティング
+
+  | 症状 | 対処 |
+  |------|------|
+  | Slack 投稿しても保存されない | docker logs knowledge-system-wordpress-1 --tail 50 で確認 |
+  | ngrok が起動しない | taskkill /f /im ngrok.exe で既存プロセス終了 → 再起動 |
+  | WordPress にアクセスできない | docker compose up -d でコンテナ再起動 |
+  | URL バリデーションエラー | Slack の <URL> 書式のパース処理を確認 |
+
+  ---
+
+  ## 構築日
+
+  - 初期構築: 2026-02-26
+  - 本番稼働確認: 2026-02-27
+
+  ---

@@ -1,0 +1,23 @@
+# Secrets
+.env
+ngrok_recovery_codes.txt
+
+# Binary / large files (keep locally, not in repo)
+*.png
+*.pdf
+*.pptx
+
+# Docker volumes
+wordpress_data/
+db_data/
+
+# Claude Code local state
+.claude/logs/
+.claude/sessions/
+.claude/state/
+.claude/memory/
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
